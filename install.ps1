@@ -32,8 +32,8 @@ $CodexHome = [IO.Path]::GetFullPath($CodexHome)
 
 $layoutScript = Join-Path $packageRoot 'scripts\Initialize-BodyResourceLayout.ps1'
 if (-not (Test-Path -LiteralPath $layoutScript -PathType Leaf)) { throw "安装包缺少本体/资源分层器：$layoutScript" }
-$layoutArguments = @('-WorkspaceRoot', $WorkspaceRoot)
-if (-not $UpdateOnly -or $MigrateLegacy) { $layoutArguments += '-MigrateLegacy' }
+$layoutArguments = @{ WorkspaceRoot = $WorkspaceRoot }
+if (-not $UpdateOnly -or $MigrateLegacy) { $layoutArguments['MigrateLegacy'] = $true }
 & $layoutScript @layoutArguments
 if ($LASTEXITCODE -ne 0) { throw '本体/资源分层初始化失败。' }
 

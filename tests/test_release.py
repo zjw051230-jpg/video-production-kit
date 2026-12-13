@@ -99,7 +99,7 @@ class ReleaseAcceptanceTests(unittest.TestCase):
         installer = (ROOT / "install.ps1").read_text(encoding="utf-8-sig")
         self.assertIn("& $layoutScript @layoutArguments", installer)
         self.assertIn("if (-not $UpdateOnly -or $MigrateLegacy)", installer)
-        self.assertIn("$layoutArguments += '-MigrateLegacy'", installer)
+        self.assertIn("$layoutArguments['MigrateLegacy'] = $true", installer)
 
         snapshot = (ROOT / "skills/manage-video-production/scripts/snapshot-project.ps1").read_text(
             encoding="utf-8-sig"
