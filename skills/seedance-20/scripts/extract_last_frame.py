@@ -66,10 +66,11 @@ def run_ffmpeg(ffmpeg: str, clip: Path, out: Path, first: bool) -> int:
     if first:
         cmd = [ffmpeg, "-y", "-i", str(clip), "-frames:v", "1", "-q:v", "2", str(out)]
     else:
-        # Seek from end-of-file, then keep overwriting one output image so the
-        # final decoded frame wins - robust across container duration quirks.
-        cmd = [ffmpeg, "-y", "-sseof", "-0.5", "-i", str(clip), "-update", "1",
-               "-frames:v", "1", "-q:v", "2", str(out)]
+        # Decode the complete video and update one image for every frame. This
+        # leaves the actual final decoded frame on disk, including when the
+        # last frame is more than 0.5 seconds before a container's EOF marker.
+        cmd = [ffmpeg, "-y", "-i", str(clip), "-map", "0:v:0", "-an", "-vsync", "0",
+               "-update", "1", "-q:v", "2", str(out)]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
         sys.stderr.write(proc.stderr[-800:] + "\n")

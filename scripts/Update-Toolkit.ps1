@@ -6,7 +6,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$expectedRepository = 'https://github.com/zjw051230-jpg/word2video4BC'
+$expectedRepository = 'https://github.com/zjw051230-jpg/video-production-kit'
 if ($Offline) { throw '离线模式不能执行 git pull；请联网后由 Codex 更新工具。' }
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw '未找到 Git，无法从 main 直接更新工具。' }
 

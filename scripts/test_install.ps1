@@ -1,73 +1,201 @@
 ﻿[CmdletBinding()]
 param(
-  [Parameter(Mandatory = $true)]
-  [string]$TestRoot
+  [string]$TestRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
-$TestRoot = [IO.Path]::GetFullPath($TestRoot)
-$workspace = Join-Path $TestRoot '工作区'
-$codexHome = Join-Path $TestRoot 'codex-home'
 $packageRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$providedTestRoot = -not [string]::IsNullOrWhiteSpace($TestRoot)
+if ($providedTestRoot) {
+  $TestRoot = [IO.Path]::GetFullPath($TestRoot)
+  if (Test-Path -LiteralPath $TestRoot) { throw "测试目录已存在，拒绝清理或覆盖：$TestRoot" }
+} else {
+  $TestRoot = Join-Path ([IO.Path]::GetTempPath()) ('video-production-kit-test-' + [guid]::NewGuid().ToString('N'))
+}
 
-if (Test-Path -LiteralPath $TestRoot) {
-  $allowedParent = [IO.Path]::GetFullPath('D:\视频工具总结\test')
-  $prefix = $allowedParent.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
-  if (-not $TestRoot.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "拒绝清理测试目录之外的路径：$TestRoot"
+$oldLocalAppData = $env:LOCALAPPDATA
+$oldMediaPackage = $env:MEDIA_ENV_PACKAGE
+$oldLegacyPackage = $env:ENV4BC_PACKAGE
+$oldPath = $env:PATH
+$testExitCode = 0
+
+function Invoke-PowerShellFile {
+  param([string]$Path, [string[]]$Arguments = @())
+  $output = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Path @Arguments 2>&1
+  $code = $LASTEXITCODE
+  return [pscustomobject]@{ ExitCode = $code; Output = @($output | ForEach-Object { [string]$_ }) }
+}
+
+function New-ReadyEnvironment {
+  param([string]$Root)
+  New-Item -ItemType Directory -Force -Path $Root | Out-Null
+  $ccSwitch = Join-Path $Root 'cc-switch.exe'
+  $apiTool = Join-Path $Root 'seedance-api-tool.exe'
+  [IO.File]::WriteAllText($ccSwitch, 'smoke-test')
+  [IO.File]::WriteAllText($apiTool, 'smoke-test')
+  $state = [ordered]@{
+    material_directories_touched = @()
+    cc_switch = [ordered]@{ path = $ccSwitch }
+    seedance_api_tool = [ordered]@{ path = $apiTool }
   }
-  Remove-Item -LiteralPath $TestRoot -Recurse -Force
-}
-New-Item -ItemType Directory -Force -Path $TestRoot | Out-Null
-
-& (Join-Path $packageRoot 'install.ps1') -WorkspaceRoot $workspace -CodexHome $codexHome -ProjectName '测试项目'
-if ($LASTEXITCODE -ne 0) { throw "安装器返回非零退出码：$LASTEXITCODE" }
-
-& py -3 -B -X utf8 (Join-Path $packageRoot 'scripts\validate_package.py') `
-  --package-root $packageRoot --workspace-root $workspace --codex-home $codexHome
-if ($LASTEXITCODE -ne 0) { throw "安装后校验失败：$LASTEXITCODE" }
-
-$logger = Join-Path $codexHome 'skills\maintain-task-log\scripts\task_log.py'
-$logOutput = & py -3 -B -X utf8 $logger read --limit 1
-if ($LASTEXITCODE -ne 0 -or (($logOutput -join "`n").Trim() -ne '[]')) {
-  throw '新工作区任务日志不是空日志。'
-}
-& py -3 -B -X utf8 $logger append --task-id 'T20260817-000001' --phase '开始' --project '测试项目' --summary '安装验证' --did '验证本体任务日志写入。'
-if ($LASTEXITCODE -ne 0) { throw '本体任务日志追加失败。' }
-if (-not ((Get-Content -LiteralPath (Join-Path $workspace '视频本体\03_运行日志\task-log.jsonl') -Raw -Encoding UTF8) -match 'T20260817-000001')) {
-  throw '本体任务日志未写入。'
+  $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Root 'install-state.json') -Encoding UTF8
 }
 
-$bodyRoot = Join-Path $workspace '视频本体'
-$resourceRoot = Join-Path $workspace '项目资源'
-foreach ($required in @(
-  '01_程序与工具\3.skills\global', '02_任务索引', '03_运行日志\task-log.jsonl', '04_模板与规范'
-)) {
-  if (-not (Test-Path -LiteralPath (Join-Path $bodyRoot $required))) { throw "视频本体缺少：$required" }
-}
-foreach ($required in @('1.projects','2.submission','3.skills','4.apis\seedance','5.summary','6.snapshot','00_本机缓存与测试')) {
-  if (-not (Test-Path -LiteralPath (Join-Path $resourceRoot $required))) { throw "项目资源缺少：$required" }
-}
-foreach ($required in @('1.projects','2.submission','3.skills\global','4.apis','5.summary\global','6.snapshot','task-log.jsonl','New-VideoProject.ps1')) {
-  if (-not (Test-Path -LiteralPath (Join-Path $workspace $required))) { throw "兼容路径缺少：$required" }
+function Assert-CommandPassed {
+  param([string]$Name, $Result)
+  if ($Result.ExitCode -ne 0) {
+    throw "$Name failed (exit $($Result.ExitCode)):`n$($Result.Output -join "`n")"
+  }
 }
 
-$project = Join-Path $workspace '1.projects\测试项目'
-foreach ($required in @('project.json','0.背景参考','4.rawtask','5.提示词包','6.生成结果','.codex\03_codexchat对应表.json')) {
-  if (-not (Test-Path -LiteralPath (Join-Path $project $required))) { throw "测试项目缺少：$required" }
+try {
+  New-Item -ItemType Directory -Force -Path $TestRoot | Out-Null
+  if (-not (Get-Command py -ErrorAction SilentlyContinue)) { throw 'Windows smoke test requires the Python launcher (py).' }
+
+  $localAppData = Join-Path $TestRoot 'local-app-data'
+  $env:LOCALAPPDATA = $localAppData
+  $env:MEDIA_ENV_PACKAGE = ''
+  $env:ENV4BC_PACKAGE = ''
+  $fakeBin = Join-Path $TestRoot 'bin'
+  New-Item -ItemType Directory -Force -Path $fakeBin | Out-Null
+  [IO.File]::WriteAllText((Join-Path $fakeBin 'ffmpeg.cmd'), "@echo off`r`nexit /b 0`r`n")
+  $env:PATH = "$fakeBin$([IO.Path]::PathSeparator)$oldPath"
+
+  $canonicalEnvironment = Join-Path $localAppData 'media-production-env'
+  $legacyEnvironment = Join-Path $localAppData 'env4BC'
+  New-ReadyEnvironment $canonicalEnvironment
+  $resolver = Join-Path $packageRoot 'scripts\Resolve-Env4BC.ps1'
+  $canonicalLookup = Invoke-PowerShellFile -Path $resolver
+  Assert-CommandPassed -Name 'canonical environment lookup' -Result $canonicalLookup
+  if (($canonicalLookup.Output -join "`n") -notmatch 'MEDIA_ENV_READY:installed:media-production-env') {
+    throw 'Canonical media-production-env lookup did not win.'
+  }
+
+  Remove-Item -LiteralPath $canonicalEnvironment -Recurse -Force
+  New-ReadyEnvironment $legacyEnvironment
+  $legacyLookup = Invoke-PowerShellFile -Path $resolver
+  Assert-CommandPassed -Name 'legacy environment lookup' -Result $legacyLookup
+  if (($legacyLookup.Output -join "`n") -notmatch 'MEDIA_ENV_READY:installed:env4BC') {
+    throw 'Legacy env4BC lookup was not accepted.'
+  }
+
+  $env:MEDIA_ENV_PACKAGE = Join-Path $TestRoot 'invalid-explicit-package.zip'
+  $env:ENV4BC_PACKAGE = Join-Path $TestRoot 'fallback-package.zip'
+  $invalidExplicit = Invoke-PowerShellFile -Path $resolver
+  if ($invalidExplicit.ExitCode -eq 0 -or (($invalidExplicit.Output -join "`n") -match 'MEDIA_ENV_READY:installed')) {
+    throw 'An invalid explicit environment bundle did not fail closed.'
+  }
+  $env:MEDIA_ENV_PACKAGE = ''
+  $env:ENV4BC_PACKAGE = ''
+
+  New-ReadyEnvironment $canonicalEnvironment
+  $workspace = Join-Path $TestRoot 'workspace'
+  $codexHome = Join-Path $TestRoot 'codex-home'
+  $installer = Join-Path $packageRoot 'install.ps1'
+  $install = Invoke-PowerShellFile -Path $installer -Arguments @(
+    '-WorkspaceRoot', $workspace,
+    '-CodexHome', $codexHome,
+    '-ProjectName', 'Smoke Project'
+  )
+  Assert-CommandPassed -Name 'fresh install' -Result $install
+
+  $project = Join-Path $workspace '项目资源\1.projects\Smoke Project'
+  $safeFixture = Join-Path $project 'safe-fixture.txt'
+  [IO.File]::WriteAllText($safeFixture, 'safe snapshot fixture')
+  $secretFixtures = @(
+    (Join-Path $project '.codex\secret-probe.txt'),
+    (Join-Path $project 'credentials.json'),
+    (Join-Path $project 'doubao_api_config.json'),
+    (Join-Path $project '.env'),
+    (Join-Path $project '.git\private-probe.txt'),
+    (Join-Path $project '4.apis\private-probe.txt'),
+    (Join-Path $project 'apis\private-probe.txt'),
+    (Join-Path $project 'private.lock'),
+    (Join-Path $project 'private.tmp'),
+    (Join-Path $project 'private.part'),
+    (Join-Path $project 'private.pyc'),
+    (Join-Path $project '__pycache__\private.pyc')
+  )
+  foreach ($fixture in $secretFixtures) {
+    $parent = Split-Path -Parent $fixture
+    New-Item -ItemType Directory -Force -Path $parent | Out-Null
+    [IO.File]::WriteAllText($fixture, 'synthetic exclusion fixture')
+  }
+
+  $protectedFixtures = @(
+    (Join-Path $workspace '项目资源\1.projects\Smoke Project\protected-project.bin'),
+    (Join-Path $workspace '项目资源\2.submission\Smoke Project\protected-submission.bin'),
+    (Join-Path $workspace '项目资源\4.apis\seedance\protected-api.bin'),
+    (Join-Path $workspace '项目资源\5.summary\Smoke Project\protected-summary.bin'),
+    (Join-Path $workspace '项目资源\6.snapshot\Smoke Project\protected-snapshot.bin')
+  )
+  $protectedDigests = @{}
+  foreach ($fixture in $protectedFixtures) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $fixture) | Out-Null
+    [IO.File]::WriteAllText($fixture, "protected:$([guid]::NewGuid().ToString('N'))")
+    $protectedDigests[$fixture] = (Get-FileHash -Algorithm SHA256 -LiteralPath $fixture).Hash
+  }
+
+  $layoutRecordPath = Join-Path $workspace '视频本体\02_任务索引\本体资源分层.json'
+  $layoutRecord = Get-Content -LiteralPath $layoutRecordPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (-not $layoutRecord.migrated_legacy) { throw 'Fresh install did not record the initial layout setup.' }
+
+  $update = Invoke-PowerShellFile -Path $installer -Arguments @(
+    '-WorkspaceRoot', $workspace,
+    '-CodexHome', $codexHome,
+    '-UpdateOnly',
+    '-Force'
+  )
+  Assert-CommandPassed -Name 'repeat UpdateOnly install' -Result $update
+
+  $layoutRecord = Get-Content -LiteralPath $layoutRecordPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($layoutRecord.migrated_legacy) { throw 'UpdateOnly triggered legacy migration.' }
+  foreach ($fixture in $protectedFixtures) {
+    $currentDigest = (Get-FileHash -Algorithm SHA256 -LiteralPath $fixture).Hash
+    if ($currentDigest -ne $protectedDigests[$fixture]) { throw "UpdateOnly changed protected fixture: $fixture" }
+  }
+
+  $updateStatePath = Join-Path $workspace '.video-production-kit\update-source.json'
+  $updateState = Get-Content -LiteralPath $updateStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if ($updateState.repository -ne 'https://github.com/zjw051230-jpg/video-production-kit') {
+    throw 'Update state does not record the canonical repository.'
+  }
+
+  $snapshotScript = Join-Path $codexHome 'skills\manage-video-production\scripts\snapshot-project.ps1'
+  $snapshot = Invoke-PowerShellFile -Path $snapshotScript -Arguments @(
+    '-WorkspaceRoot', $workspace,
+    '-Project', 'Smoke Project',
+    '-TaskId', 'T20261214-000001',
+    '-TaskDate', '2026-12-14',
+    '-Summary', 'InstallSmoke',
+    '-Label', 'before'
+  )
+  Assert-CommandPassed -Name 'snapshot exclusion smoke test' -Result $snapshot
+  $snapshotPath = ($snapshot.Output | Select-Object -Last 1).Trim()
+  if (-not (Test-Path -LiteralPath $snapshotPath -PathType Container)) { throw 'Snapshot directory was not created.' }
+  $snapshotProject = Join-Path $snapshotPath 'project'
+  if (-not (Test-Path -LiteralPath (Join-Path $snapshotProject 'safe-fixture.txt') -PathType Leaf)) {
+    throw 'Snapshot omitted an ordinary project file.'
+  }
+  foreach ($excluded in @('.codex', '.git', '4.apis', 'apis', 'credentials.json', 'doubao_api_config.json', '.env', '__pycache__')) {
+    if (Test-Path -LiteralPath (Join-Path $snapshotProject $excluded)) { throw "Snapshot included excluded path: $excluded" }
+  }
+  foreach ($excludedFile in @('private.lock', 'private.tmp', 'private.part', 'private.pyc')) {
+    if (Test-Path -LiteralPath (Join-Path $snapshotProject $excludedFile)) { throw "Snapshot included excluded file: $excludedFile" }
+  }
+
+  Write-Output "TEST PASSED: $TestRoot"
+} catch {
+  $testExitCode = 1
+  Write-Error $_
+} finally {
+  $env:LOCALAPPDATA = $oldLocalAppData
+  $env:MEDIA_ENV_PACKAGE = $oldMediaPackage
+  $env:ENV4BC_PACKAGE = $oldLegacyPackage
+  $env:PATH = $oldPath
+  if (-not $providedTestRoot -and (Test-Path -LiteralPath $TestRoot)) {
+    Remove-Item -LiteralPath $TestRoot -Recurse -Force
+  }
 }
-$chatTable = Get-Content -LiteralPath (Join-Path $project '.codex\03_codexchat对应表.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-$chatProperties = @($chatTable.chats.PSObject.Properties)
-if ($chatProperties.Count -ne 7) { throw "视频Chat数量错误：$($chatProperties.Count)" }
-if (@($chatProperties | Where-Object { $_.Value.reasoning_effort -eq 'high' }).Count -ne 0) { throw '自动Chat合同不得包含high。' }
-$delivery = $chatTable.chats.'视频生成 | 交付与复盘'
-if ($delivery.model -ne 'gpt-5.5' -or $delivery.reasoning_effort -ne 'medium') { throw '交付与复盘模型合同错误。' }
-$owner = $chatTable.chats.'视频生成 | 任务理解与镜头规划'
-if ($owner.model -ne 'gpt-5.6-sol' -or $owner.reasoning_effort -ne 'medium') { throw '入口Chat模型合同错误。' }
-$snapshotScript = Join-Path $workspace '视频本体\01_程序与工具\3.skills\global\manage-video-production\scripts\snapshot-project.ps1'
-$snapshotPath = & $snapshotScript -WorkspaceRoot $workspace -Project '测试项目' -TaskId 'T20260817-000001' -TaskDate '2026-08-17' -Summary '安装验证' -Label 'before'
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $snapshotPath)) { throw '规范快照创建失败。' }
-if (-not $snapshotPath.StartsWith((Join-Path $workspace '项目资源\6.snapshot'), [StringComparison]::OrdinalIgnoreCase)) {
-  throw "快照未写入项目资源：$snapshotPath"
-}
-Write-Output "TEST PASSED: $TestRoot"
+
+if ($testExitCode -ne 0) { exit $testExitCode }

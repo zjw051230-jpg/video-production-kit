@@ -1,5 +1,7 @@
 # 视频生成多 Chat 工作流
 
+此工作流属于官方 [video-production-kit](https://github.com/zjw051230-jpg/video-production-kit)，本机环境由 [media-production-env](https://github.com/zjw051230-jpg/media-production-env) 提供。旧 `env4BC` 环境仍兼容。
+
 ## 固定 Chat 与模型
 
 每个项目必须建立七个独立 Codex Chat，名称和合同固定：

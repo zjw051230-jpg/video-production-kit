@@ -1,0 +1,30 @@
+{
+  "profile_name": "seedance-rest-fixture",
+  "schema_version": 1,
+  "mode": "fixture",
+  "verified_for_live_image_jobs": false,
+  "base_url": "http://127.0.0.1:8765",
+  "endpoints": {
+    "upload_image": "/api/upload/image",
+    "upload_video": "/api/upload/video",
+    "upload_audio": "/api/upload/audio",
+    "submit_video": "/v1/videos",
+    "get_video": "/v1/videos/{id}",
+    "download_video": "/v1/videos/{id}/content"
+  },
+  "response_fields": {
+    "upload_filename_field": "filename",
+    "job_id_field": "id",
+    "status_field": "status"
+  },
+  "video_payload_fields": [
+    "reference_images",
+    "background_master",
+    "character_turnaround",
+    "keyframes",
+    "prompt",
+    "seconds",
+    "aspect_ratio",
+    "model"
+  ]
+}

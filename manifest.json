@@ -1,7 +1,7 @@
 {
-  "name": "word2video4BC",
-  "version": "2.2.0",
-  "environment_dependency": "env4BC",
+  "name": "video-production-kit",
+  "version": "2.3.0",
+  "environment_dependency": "media-production-env",
   "workspace_schema": 2,
   "skills": [
     "maintain-task-log",

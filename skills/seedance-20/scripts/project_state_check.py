@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
+from pathlib import PurePosixPath
 
 
 REQUIRED_PROJECT_FIELDS = {
@@ -67,6 +69,95 @@ def sequence_paths(root: Path) -> list[Path]:
     return sorted(paths)
 
 
+def iter_asset_records(value: object):
+    """Yield records that explicitly declare both an asset path and digest."""
+    if isinstance(value, dict):
+        if "path" in value and "sha256" in value:
+            yield value
+        for child in value.values():
+            yield from iter_asset_records(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from iter_asset_records(child)
+
+
+def validate_asset_records(data: dict, root: Path, rel: str, errors: list[str]) -> None:
+    for record in iter_asset_records(data):
+        declared_path = record.get("path")
+        expected = record.get("sha256")
+        if not isinstance(declared_path, str) or not declared_path.strip():
+            errors.append(f"{rel}: asset path must be a non-empty path string")
+            continue
+        if not isinstance(expected, str) or len(expected) != 64 or any(c not in "0123456789abcdefABCDEF" for c in expected):
+            errors.append(f"{rel}: asset {declared_path!r} has an invalid SHA-256 digest")
+            continue
+
+        # Asset paths are project-relative. Reject lexical traversal before
+        # resolving so an in-root path cannot disguise an escape attempt.
+        normalized = declared_path.replace("\\", "/")
+        if Path(declared_path).is_absolute() or PurePosixPath(normalized).is_absolute() or ".." in PurePosixPath(normalized).parts:
+            errors.append(f"{rel}: asset path escapes project root: {declared_path}")
+            continue
+        asset_path = root / declared_path
+        try:
+            resolved = asset_path.resolve(strict=True)
+            resolved.relative_to(root)
+        except FileNotFoundError:
+            errors.append(f"{rel}: asset file does not exist: {declared_path}")
+            continue
+        except (OSError, RuntimeError, ValueError):
+            errors.append(f"{rel}: asset path escapes project root or cannot be resolved: {declared_path}")
+            continue
+        if not resolved.is_file():
+            errors.append(f"{rel}: asset path is not a file: {declared_path}")
+            continue
+        try:
+            actual = hashlib.sha256(resolved.read_bytes()).hexdigest()
+        except OSError as exc:
+            errors.append(f"{rel}: cannot read asset file {declared_path}: {exc}")
+            continue
+        if actual.lower() != expected.lower():
+            errors.append(f"{rel}: asset SHA-256 mismatch for {declared_path}")
+
+
+def clip_parent_id(clip: dict) -> object:
+    for field in ("parent_clip_id", "predecessor_clip_id", "predecessor_id"):
+        parent = clip.get(field)
+        if parent:
+            return parent
+    return None
+
+
+def report_parent_cycles(clips: list[dict], rel: str, errors: list[str]) -> None:
+    by_id = {clip.get("clip_id"): clip for clip in clips if isinstance(clip.get("clip_id"), str)}
+    state: dict[str, int] = {}
+    stack: list[str] = []
+    reported: set[tuple[str, ...]] = set()
+
+    def visit(clip_id: str) -> None:
+        marker = state.get(clip_id, 0)
+        if marker == 2:
+            return
+        if marker == 1:
+            start = stack.index(clip_id)
+            cycle = tuple(stack[start:] + [clip_id])
+            canonical = min(tuple(cycle[i:-1] + cycle[:i]) for i in range(len(cycle) - 1))
+            if canonical not in reported:
+                reported.add(canonical)
+                errors.append(f"{rel}: predecessor/parent clip cycle detected: {' -> '.join(cycle)}")
+            return
+        state[clip_id] = 1
+        stack.append(clip_id)
+        parent = clip_parent_id(by_id[clip_id])
+        if isinstance(parent, str) and parent in by_id:
+            visit(parent)
+        stack.pop()
+        state[clip_id] = 2
+
+    for clip_id in by_id:
+        visit(clip_id)
+
+
 def validate_project(path: Path, root: Path) -> list[str]:
     rel = path.relative_to(root).as_posix()
     errors: list[str] = []
@@ -86,6 +177,8 @@ def validate_project(path: Path, root: Path) -> list[str]:
     if data["project_mode"] == "sequence_project" and not data["story"].get("final_outcome"):
         errors.append(f"{rel}: sequence project missing final_outcome")
     check_required(data["story"], REQUIRED_STORY_FIELDS, f"{rel}: story", errors)
+
+    validate_asset_records(data, root, rel, errors)
 
     clip_ids = set()
     accepted_ids = set()
@@ -130,7 +223,16 @@ def validate_project(path: Path, root: Path) -> list[str]:
                 errors.append(f"{rel}: scene {sid} lists clip {assigned} more than once")
             seen_assigned.add(assigned)
         scene_assigned[sid] = seen_assigned
-    for clip in data["clips"]:
+    clips = data.get("clips")
+    if not isinstance(clips, list):
+        errors.append(f"{rel}: clips must be an array of clip objects")
+        clips = []
+    valid_clips = []
+    for clip in clips:
+        if not isinstance(clip, dict):
+            errors.append(f"{rel}: clips entries must be objects")
+            continue
+        valid_clips.append(clip)
         check_required(clip, REQUIRED_CLIP_FIELDS, f"{rel}: clip", errors)
         cid = clip.get("clip_id")
         if cid in clip_ids:
@@ -159,12 +261,15 @@ def validate_project(path: Path, root: Path) -> list[str]:
         if clip.get("status") == "rejected" and clip.get("observed_end_state"):
             errors.append(f"{rel}: rejected clip {cid} must not publish observed_end_state as canon")
 
-    for clip in data["clips"]:
+    report_parent_cycles(valid_clips, rel, errors)
+    for clip in valid_clips:
         cid = clip.get("clip_id")
-        parent = clip.get("parent_clip_id")
+        parent = clip_parent_id(clip)
         if clip.get("sequence_index", 1) > 1:
             if not parent:
                 errors.append(f"{rel}: later clip {cid} missing parent_clip_id")
+            elif not isinstance(parent, str):
+                errors.append(f"{rel}: later clip {cid} parent_clip_id must be a string")
             elif parent not in clip_ids:
                 errors.append(f"{rel}: later clip {cid} parent {parent} is missing")
             elif clip.get("status") != "planned" and parent not in accepted_ids:
@@ -176,7 +281,14 @@ def validate_project(path: Path, root: Path) -> list[str]:
         if overlap_done_current:
             errors.append(f"{rel}: clip {cid} replays completed beats: {sorted(overlap_done_current)}")
 
-    for beat in data["beats"]:
+    beats = data.get("beats")
+    if not isinstance(beats, list):
+        errors.append(f"{rel}: beats must be an array of beat objects")
+        beats = []
+    for beat in beats:
+        if not isinstance(beat, dict):
+            errors.append(f"{rel}: beats entries must be objects")
+            continue
         check_required(beat, REQUIRED_BEAT_FIELDS, f"{rel}: beat", errors)
         assigned = beat.get("assigned_clip_id")
         if assigned is not None and assigned not in clip_ids:
@@ -198,7 +310,14 @@ def validate_project(path: Path, root: Path) -> list[str]:
         if owners and sid not in owners:
             errors.append(f"{rel}: clip {cid} carries scene_id {sid} but is listed under scene {owners[0]}")
 
-    for ref in data.get("reference_registry", []):
+    references = data.get("reference_registry", [])
+    if not isinstance(references, list):
+        errors.append(f"{rel}: reference_registry must be an array")
+        references = []
+    for ref in references:
+        if not isinstance(ref, dict):
+            errors.append(f"{rel}: reference_registry entries must be objects")
+            continue
         if not ref.get("preserve_exact_tag"):
             errors.append(f"{rel}: reference {ref.get('tag')} must set preserve_exact_tag true")
 

@@ -15,12 +15,36 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
       - name: Validate publishable package
-        run: python scripts/validate_package.py --package-root .
+        run: python -B scripts/validate_package.py --package-root .
+      - name: Run repository tests
+        run: python -B -m unittest discover -s tests -v
+      - name: Run Seedance tests
+        run: python -B -m unittest discover -s skills/seedance-20/tests -v
       - name: Validate Seedance skill collection
         working-directory: skills/seedance-20
         run: |
-          python scripts/validate_skills.py
-          python scripts/behavior_contract_check.py
-          python scripts/prompt_lint.py --self-test
+          python -B scripts/validate_skills.py
+          python -B scripts/behavior_contract_check.py
+          python -B scripts/prompt_lint.py --self-test
+          python -B scripts/extract_last_frame.py --self-test
 
+  windows-ci:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate publishable package
+        run: python -B scripts/validate_package.py --package-root .
+      - name: Check workflow state contract
+        run: python -B tests/test_workflow_state.py
+      - name: Check release acceptance contract
+        run: python -B tests/test_release.py
+      - name: Run offline Windows install smoke test
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test_install.ps1

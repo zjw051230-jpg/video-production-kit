@@ -48,6 +48,39 @@ function Limit-TextElements {
     return $Value.Substring(0, $indexes[$Maximum])
 }
 
+function Test-SnapshotExcludedName {
+    param([Parameter(Mandatory = $true)][string]$Name)
+
+    if ($Name -in @('.codex', '.git', '4.apis', 'apis', 'credentials.json', 'doubao_api_config.json', '.env', '__pycache__')) {
+        return $true
+    }
+
+    return $Name -match '(?i)(\.lock|\.tmp|\.part|\.pyc)$'
+}
+
+function Copy-SnapshotTree {
+    param(
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination
+    )
+
+    foreach ($item in Get-ChildItem -Force -LiteralPath $Source) {
+        if (Test-SnapshotExcludedName -Name $item.Name) { continue }
+
+        # Skip reparse points entirely so junctions and symlinks cannot pull data
+        # from outside the project or create cycles inside the snapshot.
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+
+        $target = Join-Path $Destination $item.Name
+        if ($item.PSIsContainer) {
+            New-Item -ItemType Directory -Path $target -Force | Out-Null
+            Copy-SnapshotTree -Source $item.FullName -Destination $target
+        } else {
+            Copy-Item -LiteralPath $item.FullName -Destination $target -Force
+        }
+    }
+}
+
 $Project = $Project.Trim()
 $TaskId = $TaskId.Trim()
 $Summary = (Limit-TextElements -Value $Summary.Trim() -Maximum 10).TrimEnd('.', ' ')
@@ -106,9 +139,7 @@ try {
     $snapshotProjectPath = Join-Path $tempPath 'project'
     New-Item -ItemType Directory -Path $snapshotProjectPath -Force | Out-Null
 
-    Get-ChildItem -Force -LiteralPath $projectPath | ForEach-Object {
-        Copy-Item -LiteralPath $_.FullName -Destination $snapshotProjectPath -Recurse -Force
-    }
+    Copy-SnapshotTree -Source $projectPath -Destination $snapshotProjectPath
 
     $manifest = [ordered]@{
         project = $Project
