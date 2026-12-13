@@ -5,10 +5,19 @@ import argparse
 import hashlib
 import json
 import os
-import time
+import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
+
+sys.dont_write_bytecode = True
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8")
+from workflow_state import (
+    load_json, mutate_json, record_submit_intent, record_submit_outcome,
+    reconcile_intent, replay_submit_journal, routing_profile, write_json,
+)
 
 CHAT_ORDER = (
     "视频生成 | 任务理解与镜头规划",
@@ -46,36 +55,63 @@ def api_state_path(project: Path) -> Path:
 
 
 def load(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8-sig"))
+    return load_json(path)
 
 
 def write(path: Path, data: dict[str, Any]) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    json.loads(temporary.read_text(encoding="utf-8"))
-    os.replace(temporary, path)
+    write_json(path, data)
 
 
 def mutate(path: Path, action: Callable[[dict[str, Any]], Any]) -> Any:
-    lock = path.with_suffix(path.suffix + ".lock")
-    deadline = time.monotonic() + 15
-    descriptor = None
-    while descriptor is None:
-        try:
-            descriptor = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise RuntimeError(f"工作流映射被其他Chat占用：{lock}")
-            time.sleep(0.2)
-    try:
-        data = load(path)
+    def commit(data: dict[str, Any]) -> Any:
         result = action(data)
         data["updated_at"] = now()
-        write(path, data)
         return result
-    finally:
-        os.close(descriptor)
-        lock.unlink(missing_ok=True)
+    return mutate_json(path, commit)
+
+
+def routing_contract(project_root: Path, role: str, chat: dict[str, Any]) -> tuple[str, str, str]:
+    profile, revision = routing_profile(project_root, CHAT_ORDER, forbid_high=True)
+    override = profile.get(role, {})
+    return (
+        override.get("model", chat.get("model")),
+        override.get("reasoning_effort", chat.get("reasoning_effort")),
+        revision,
+    )
+
+
+def verify_approval_gates(data: dict[str, Any], args: argparse.Namespace, project_root: Path) -> dict[str, Any] | None:
+    required = list(args.require_approval)
+    paid_stage = args.to_chat == "视频生成 | 生成提交"
+    if paid_stage and not args.legacy_skip_approval and not required:
+        return {"ready": False, "approval_required": True,
+                "reason": "付费生成提交必须提供已批准的 --require-approval gate_id"}
+    if args.legacy_skip_approval:
+        return None
+    gates = data.get("approval_gates", {})
+    for gate_id in required:
+        gate = gates.get(gate_id) if isinstance(gates, dict) else None
+        if not isinstance(gate, dict) or gate.get("status") != "approved":
+            return {"ready": False, "approval_required": True, "gate_id": gate_id,
+                    "reason": "审批门禁不存在或尚未批准"}
+        if Path(str(gate.get("project_root", ""))).resolve() != project_root.resolve():
+            return {"ready": False, "approval_required": True, "approval_invalidated": True,
+                    "gate_id": gate_id, "reason": "审批项目根目录与当前项目不匹配"}
+        mismatches = {}
+        for key, actual in (("input_revision", args.input_revision),
+                            ("artifact_digest", args.artifact_digest)):
+            if actual is not None and gate.get(key) != actual:
+                mismatches[key] = {"approved": gate.get(key), "requested": actual}
+        approved_limit = gate.get("batch_limit")
+        if args.batch_limit is not None and approved_limit is not None and args.batch_limit > approved_limit:
+            mismatches["batch_limit"] = {"approved_max": approved_limit, "requested": args.batch_limit}
+        if mismatches:
+            gate.update({"status": "invalidated", "invalidated_at": now(),
+                         "invalidation": mismatches})
+            return {"ready": False, "approval_required": True, "approval_invalidated": True,
+                    "gate_id": gate_id, "mismatches": mismatches,
+                    "reason": "审批版本或批量上限不匹配"}
+    return None
 
 
 def get_chat(data: dict[str, Any], name: str) -> dict[str, Any]:
@@ -107,6 +143,7 @@ def remote_terminal_summary(path: Path) -> dict[str, Any]:
 def bootstrap_report(data: dict[str, Any]) -> dict[str, Any]:
     chats = data.get("chats", {})
     project_root = data.get("project_root") or "<项目>"
+    profile, profile_revision = routing_profile(Path(project_root), CHAT_ORDER, forbid_high=True)
     missing_chats = [name for name in CHAT_ORDER if not isinstance(chats.get(name), dict)]
     missing_threads = [
         name for name in CHAT_ORDER
@@ -123,17 +160,17 @@ def bootstrap_report(data: dict[str, Any]) -> dict[str, Any]:
     model_mismatches = [
         {
             "chat": name,
-            "required_model": chats[name].get("model"),
+            "required_model": profile.get(name, {}).get("model", chats[name].get("model")),
             "actual_model": chats[name].get("actual_model"),
-            "required_reasoning_effort": chats[name].get("reasoning_effort"),
+            "required_reasoning_effort": profile.get(name, {}).get("reasoning_effort", chats[name].get("reasoning_effort")),
             "actual_reasoning_effort": chats[name].get("actual_reasoning_effort"),
         }
         for name in CHAT_ORDER
         if isinstance(chats.get(name), dict)
         and (
-            chats[name].get("actual_model") not in (None, chats[name].get("model"))
+            chats[name].get("actual_model") not in (None, profile.get(name, {}).get("model", chats[name].get("model")))
             or chats[name].get("actual_reasoning_effort") not in (
-                None, chats[name].get("reasoning_effort")
+                None, profile.get(name, {}).get("reasoning_effort", chats[name].get("reasoning_effort"))
             )
         )
     ]
@@ -147,8 +184,8 @@ def bootstrap_report(data: dict[str, Any]) -> dict[str, Any]:
         chat = chats.get(name)
         if not isinstance(chat, dict):
             continue
-        model = chat.get("model")
-        effort = chat.get("reasoning_effort")
+        model = profile.get(name, {}).get("model", chat.get("model"))
+        effort = profile.get(name, {}).get("reasoning_effort", chat.get("reasoning_effort"))
         if effort == "high":
             automatic_contract_errors.append(f"{name}禁止自动使用high")
         if model == "gpt-5.6-sol" and effort != "medium":
@@ -165,8 +202,9 @@ def bootstrap_report(data: dict[str, Any]) -> dict[str, Any]:
         record_policy_errors.append("record_is_one_way必须为true")
     creation_contracts = {
         name: {
-            "model": chats[name].get("model"),
-            "reasoning_effort": chats[name].get("reasoning_effort"),
+            "model": profile.get(name, {}).get("model", chats[name].get("model")),
+            "reasoning_effort": profile.get(name, {}).get("reasoning_effort", chats[name].get("reasoning_effort")),
+            "routing_profile_revision": profile_revision,
             "prompt_file": chats[name].get("prompt_file"),
             "initial_message": chats[name].get("initial_message") or FULL_ACCESS_MESSAGE,
             "access_verification": {
@@ -238,10 +276,49 @@ def main() -> int:
     handoff.add_argument("--task-id", default="")
     handoff.add_argument("--summary", required=True)
     handoff.add_argument("--remote-state-file", type=Path)
+    handoff.add_argument("--require-approval", action="append", default=[])
+    handoff.add_argument("--input-revision")
+    handoff.add_argument("--artifact-digest")
+    handoff.add_argument("--batch-limit", type=int)
+    handoff.add_argument("--legacy-skip-approval", action="store_true",
+                         help="Legacy test compatibility only; bypass mandatory paid-stage approval.")
 
     complete = sub.add_parser("complete")
     complete.add_argument("--chat", required=True)
     complete.add_argument("--lease-id", required=True)
+    complete.add_argument("--expected-epoch", type=int)
+
+    fail_task = sub.add_parser("fail-task")
+    fail_task.add_argument("--chat", required=True)
+    fail_task.add_argument("--lease-id", required=True)
+    fail_task.add_argument("--expected-epoch", type=int)
+    fail_task.add_argument("--error-code", default="runtime_error")
+    fail_task.add_argument("--reason", required=True)
+
+    reclaim = sub.add_parser("reclaim-lease")
+    reclaim.add_argument("--chat", required=True)
+    reclaim.add_argument("--expected-lease-id", required=True)
+    reclaim.add_argument("--expected-epoch", type=int)
+    reclaim.add_argument("--reason", required=True)
+
+    req_gate = sub.add_parser("request-approval")
+    req_gate.add_argument("--gate-id", required=True)
+    req_gate.add_argument("--stage", required=True)
+    req_gate.add_argument("--summary", required=True)
+    req_gate.add_argument("--task-id", default="")
+    req_gate.add_argument("--input-revision")
+    req_gate.add_argument("--artifact-digest")
+    req_gate.add_argument("--batch-limit", type=int)
+
+    approve = sub.add_parser("approve-gate")
+    approve.add_argument("--gate-id", required=True)
+    approve.add_argument("--reviewer", default="user")
+    approve.add_argument("--note", default="")
+
+    reject = sub.add_parser("reject-gate")
+    reject.add_argument("--gate-id", required=True)
+    reject.add_argument("--reviewer", default="user")
+    reject.add_argument("--reason", required=True)
 
     acknowledge = sub.add_parser("ack-feedback")
     acknowledge.add_argument("--chat", required=True)
@@ -251,8 +328,32 @@ def main() -> int:
     sub.add_parser("show")
     sub.add_parser("check-pause")
     sub.add_parser("bootstrap-status")
+    sub.add_parser("replay-submit-journal")
+
+    outcome = sub.add_parser("record-submit-outcome")
+    outcome.add_argument("--intent-id", required=True)
+    outcome.add_argument("--outcome", required=True)
+    outcome.add_argument("--detail", action="append", default=[])
+
+    reconcile = sub.add_parser("reconcile-intent")
+    reconcile.add_argument("--intent-id", required=True)
+    reconcile.add_argument("--outcome", required=True)
+    reconcile.add_argument("--detail", action="append", default=[])
     args = parser.parse_args()
     path = table_path(args.project_root)
+
+    if args.command == "replay-submit-journal":
+        print(json.dumps(replay_submit_journal(args.project_root), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.command in {"record-submit-outcome", "reconcile-intent"}:
+        details = dict(item.split("=", 1) for item in args.detail if "=" in item)
+        if args.command == "record-submit-outcome":
+            event = record_submit_outcome(args.project_root, args.intent_id, args.outcome, details=details)
+        else:
+            event = reconcile_intent(args.project_root, args.intent_id, args.outcome, details=details)
+        print(json.dumps(event, ensure_ascii=False, indent=2))
+        return 0
 
     if args.command == "show":
         print(json.dumps(load(path), ensure_ascii=False, indent=2))
@@ -302,8 +403,7 @@ def main() -> int:
     if args.command == "register":
         def action(data: dict[str, Any]) -> dict[str, Any]:
             chat = get_chat(data, args.chat)
-            required_model = chat.get("model")
-            required_effort = chat.get("reasoning_effort")
+            required_model, required_effort, profile_revision = routing_contract(args.project_root, args.chat, chat)
             if args.actual_model != required_model:
                 raise ValueError(
                     f"模型不匹配：{args.chat} 要求 {required_model}，实际 {args.actual_model}"
@@ -323,6 +423,7 @@ def main() -> int:
             chat["actual_model"] = args.actual_model
             chat["actual_reasoning_effort"] = args.actual_reasoning_effort
             chat["model_verified"] = True
+            chat["routing_profile_revision"] = profile_revision
             report = bootstrap_report(data)
             data["workflow_ready"] = report["ready"]
             data["bootstrap_required"] = not report["ready"]
@@ -346,15 +447,17 @@ def main() -> int:
     if args.command == "restore-contract-model":
         def action(data: dict[str, Any]) -> dict[str, Any]:
             chat = get_chat(data, args.chat)
-            if args.actual_model != chat.get("model") or args.actual_reasoning_effort != chat.get("reasoning_effort"):
+            required_model, required_effort, profile_revision = routing_contract(args.project_root, args.chat, chat)
+            if args.actual_model != required_model or args.actual_reasoning_effort != required_effort:
                 raise ValueError(
-                    f"尚未恢复合同设置：要求 {chat.get('model')}/{chat.get('reasoning_effort')}，"
+                    f"尚未恢复合同设置：要求 {required_model}/{required_effort}，"
                     f"实际 {args.actual_model}/{args.actual_reasoning_effort}"
                 )
             chat["actual_model"] = args.actual_model
             chat["actual_reasoning_effort"] = args.actual_reasoning_effort
             chat["model_verified"] = True
             chat["temporary_high_active"] = False
+            chat["routing_profile_revision"] = profile_revision
             return {"chat": args.chat, "restored": True}
         print(json.dumps(mutate(path, action), ensure_ascii=False))
         return 0
@@ -362,7 +465,8 @@ def main() -> int:
     if args.command == "mark-manual-high":
         def action(data: dict[str, Any]) -> dict[str, Any]:
             chat = get_chat(data, args.chat)
-            if chat.get("model") != "gpt-5.6-sol":
+            required_model, required_effort, _ = routing_contract(args.project_root, args.chat, chat)
+            if required_model != "gpt-5.6-sol" or required_effort != "medium":
                 raise ValueError("只有合同模型为gpt-5.6-sol的Chat允许用户手动临时开启high")
             chat["temporary_high_active"] = True
             chat["actual_model"] = "gpt-5.6-sol"
@@ -383,6 +487,8 @@ def main() -> int:
                 raise ValueError(f"Chat没有可完成的活动任务：{args.chat}")
             if active.get("lease_id") != args.lease_id:
                 raise ValueError("lease-id不匹配；拒绝结束或清空其他任务")
+            if args.expected_epoch is not None and active.get("lease_epoch") != args.expected_epoch:
+                raise ValueError("expected-epoch不匹配；拒绝完成过期租约")
             chat["status"] = 0
             completed = {**active, "completed_at": now()}
             chat["last_completed_task"] = completed
@@ -414,6 +520,11 @@ def main() -> int:
                         "lease_id": args.lease_id,
                     } if acknowledgement_required else None,
                 }
+            if active.get("submit_intent_id"):
+                record_submit_outcome(
+                    args.project_root, active["submit_intent_id"], "submitted",
+                    details={"lease_id": args.lease_id, "chat": args.chat},
+                )
             return {
                 "chat": args.chat,
                 "status": 0,
@@ -422,6 +533,96 @@ def main() -> int:
                 "one_way_terminal": one_way_terminal,
                 "report_to_owner": False if one_way_terminal else bool(feedback_contract),
             }
+        print(json.dumps(mutate(path, action), ensure_ascii=False))
+        return 0
+
+    if args.command == "fail-task":
+        def action(data: dict[str, Any]) -> dict[str, Any]:
+            chat = get_chat(data, args.chat)
+            active = chat.get("active_task")
+            if not isinstance(active, dict):
+                raise ValueError(f"Chat没有活动任务可上报失败：{args.chat}")
+            if active.get("lease_id") != args.lease_id:
+                raise ValueError("lease-id不匹配；拒绝上报其他任务失败")
+            if args.expected_epoch is not None and active.get("lease_epoch") != args.expected_epoch:
+                raise ValueError("expected-epoch不匹配；拒绝报告过期租约")
+            failed = {
+                **active, "failed_at": now(), "error_code": args.error_code,
+                "reason": args.reason, "chat": args.chat,
+            }
+            chat["status"] = 0
+            chat["active_task"] = None
+            chat["last_failed_task"] = failed
+            data.setdefault("incident_history", []).append(failed)
+            owner_name = data.get("workflow_owner", OWNER_CHAT)
+            owner = get_chat(data, owner_name)
+            waiting = owner.get("waiting_for_feedback")
+            if isinstance(waiting, dict) and waiting.get("lease_id") == args.lease_id:
+                owner["waiting_for_feedback"] = None
+            return {"chat": args.chat, "status": 0, "escalate_to": owner_name,
+                    "owner_thread_id": owner.get("thread_id"), "incident": failed}
+        print(json.dumps(mutate(path, action), ensure_ascii=False))
+        return 0
+
+    if args.command == "reclaim-lease":
+        def action(data: dict[str, Any]) -> dict[str, Any]:
+            chat = get_chat(data, args.chat)
+            active = chat.get("active_task")
+            if not isinstance(active, dict):
+                raise ValueError(f"Chat当前没有占用中的租约：{args.chat}")
+            if active.get("lease_id") != args.expected_lease_id:
+                raise ValueError("expected-lease-id不匹配；拒绝回收更新的租约")
+            if args.expected_epoch is not None and active.get("lease_epoch") != args.expected_epoch:
+                raise ValueError("expected-epoch不匹配；拒绝回收过期租约")
+            reclaimed = {**active, "reclaimed_at": now(), "reason": args.reason, "chat": args.chat}
+            chat["status"] = 0
+            chat["active_task"] = None
+            chat["last_reclaimed_task"] = reclaimed
+            data.setdefault("incident_history", []).append({"type": "lease_reclaimed", **reclaimed})
+            owner_name = data.get("workflow_owner", OWNER_CHAT)
+            owner = get_chat(data, owner_name)
+            waiting = owner.get("waiting_for_feedback")
+            if isinstance(waiting, dict) and waiting.get("lease_id") == active.get("lease_id"):
+                owner["waiting_for_feedback"] = None
+            return {"chat": args.chat, "status": 0, "reclaimed": reclaimed}
+        print(json.dumps(mutate(path, action), ensure_ascii=False))
+        return 0
+
+    if args.command == "request-approval":
+        def action(data: dict[str, Any]) -> dict[str, Any]:
+            gates = data.setdefault("approval_gates", {})
+            binding = {
+                "gate_id": args.gate_id, "stage": args.stage,
+                "project_root": str(args.project_root.resolve()),
+                "input_revision": args.input_revision, "artifact_digest": args.artifact_digest,
+                "batch_limit": args.batch_limit,
+            }
+            existing = gates.get(args.gate_id)
+            if isinstance(existing, dict):
+                if any(existing.get(key) != value for key, value in binding.items()):
+                    raise ValueError("gate_id已绑定其他审批版本；请使用新的gate_id")
+                return existing
+            gate = {**binding, "task_ID": args.task_id or None, "summary": args.summary,
+                    "status": "pending", "requested_at": now(), "decided_at": None,
+                    "reviewer": None, "note": None}
+            gates[args.gate_id] = gate
+            return gate
+        print(json.dumps(mutate(path, action), ensure_ascii=False))
+        return 0
+
+    if args.command in {"approve-gate", "reject-gate"}:
+        def action(data: dict[str, Any]) -> dict[str, Any]:
+            gates = data.setdefault("approval_gates", {})
+            gate = gates.get(args.gate_id)
+            if not isinstance(gate, dict):
+                raise ValueError(f"审批门禁不存在：{args.gate_id}")
+            if args.command == "approve-gate":
+                gate.update(status="approved", decision="approved", decided_at=now(),
+                            reviewer=args.reviewer, note=args.note or None)
+            else:
+                gate.update(status="rejected", decision="rejected", decided_at=now(),
+                            reviewer=args.reviewer, note=args.reason)
+            return gate
         print(json.dumps(mutate(path, action), ensure_ascii=False))
         return 0
 
@@ -469,19 +670,21 @@ def main() -> int:
                     }
                 if not target.get("thread_id"):
                     raise ValueError(f"{OWNER_CHAT}尚未登记thread_id")
+                model, reasoning_effort, profile_revision = routing_contract(args.project_root, args.to_chat, target)
                 return {
                     "ready": True,
                     "emergency": True,
                     "thread_id": target["thread_id"],
                     "host_id": target.get("host_id", "local"),
-                    "model": target["model"],
-                    "reasoning_effort": target["reasoning_effort"],
+                    "model": model,
+                    "reasoning_effort": reasoning_effort,
+                    "routing_profile_revision": profile_revision,
                     "prompt_file": target["prompt_file"],
                     "dispatch_contract": {
                         "thread_id": target["thread_id"],
                         "host_id": target.get("host_id", "local"),
-                        "model": target["model"],
-                        "reasoning_effort": target["reasoning_effort"],
+                        "model": model,
+                        "reasoning_effort": reasoning_effort,
                         "prompt_file": target["prompt_file"],
                         "defaults_forbidden": True,
                     },
@@ -506,6 +709,10 @@ def main() -> int:
                     "waiting_for_feedback": waiting,
                     "required_action": "停止继续处理；使用Codex任务等待工具等待指定thread反馈",
                 }
+            approval_block = verify_approval_gates(data, args, args.project_root)
+            if approval_block:
+                approval_block.setdefault("required_action", "请更新审批版本或运行 approve-gate 后重试")
+                return approval_block
             terminal_gate = None
             if args.to_chat == PULLBACK_CHAT:
                 if args.from_chat != MONITOR_CHAT:
@@ -519,9 +726,12 @@ def main() -> int:
                         "reason": "整批远端任务尚未结束；必须满足 success + failed == total",
                         "required_action": "监控Chat继续查询；不得占用或通知拉回Chat",
                     }
-            retry_key = hashlib.sha256(
-                f"{args.from_chat}\0{args.to_chat}\0{args.task_id}\0{args.summary}\0{args.remote_state_file or ''}".encode("utf-8")
-            ).hexdigest()[:12]
+            retry_payload = (
+                args.from_chat, args.to_chat, args.task_id, args.summary,
+                str(args.remote_state_file or ""), tuple(args.require_approval),
+                args.input_revision or "", args.artifact_digest or "", args.batch_limit,
+            )
+            retry_key = hashlib.sha256("\0".join(map(str, retry_payload)).encode("utf-8")).hexdigest()[:12]
             retry_automation_id = f"video-chat-retry-{target.get('order', 0)}-{retry_key}"
             if target.get("status") == 1 or target.get("active_task"):
                 retry = int(data.get("busy_retry_minutes", 5))
@@ -537,6 +747,10 @@ def main() -> int:
                         "task_ID": args.task_id or None,
                         "summary": args.summary,
                         "remote_state_file": str(args.remote_state_file.resolve()) if args.remote_state_file else None,
+                        "require_approval": list(args.require_approval),
+                        "input_revision": args.input_revision,
+                        "artifact_digest": args.artifact_digest,
+                        "batch_limit": args.batch_limit,
                     },
                 }
                 data.setdefault("pending_retries", {})[retry_automation_id] = {
@@ -558,16 +772,35 @@ def main() -> int:
                 raise ValueError(f"目标Chat尚未验证完全访问权限：{args.to_chat}")
             if not target.get("model_verified"):
                 raise ValueError(f"目标Chat尚未验证实际模型和思考程度：{args.to_chat}")
+            model, reasoning_effort, profile_revision = routing_contract(args.project_root, args.to_chat, target)
+            if target.get("actual_model") not in (None, model) or target.get("actual_reasoning_effort") not in (None, reasoning_effort):
+                raise ValueError(f"路由配置版本变化；请重新register并验证目标Chat：{args.to_chat}")
+            data["lease_epoch"] = int(data.get("lease_epoch", 0)) + 1
+            lease_epoch = data["lease_epoch"]
             lease_id = os.urandom(16).hex()
             active_task = {
                 "lease_id": lease_id,
+                "lease_epoch": lease_epoch,
                 "task_ID": args.task_id or None,
                 "summary": args.summary,
                 "from_chat": args.from_chat,
                 "assigned_at": now(),
                 "remote_state_file": terminal_gate["state_file"] if terminal_gate else None,
                 "terminal_gate": terminal_gate,
+                "require_approval": list(args.require_approval),
+                "input_revision": args.input_revision,
+                "artifact_digest": args.artifact_digest,
+                "batch_limit": args.batch_limit,
+                "routing_profile_revision": profile_revision,
             }
+            if args.to_chat == "视频生成 | 生成提交":
+                intent = record_submit_intent(
+                    args.project_root, stage=args.to_chat, task_id=args.task_id or None,
+                    lease_id=lease_id, input_revision=args.input_revision,
+                    artifact_digest=args.artifact_digest, batch_limit=args.batch_limit,
+                    details={"approval_gates": list(args.require_approval)},
+                )
+                active_task["submit_intent_id"] = intent["intent_id"]
             target["status"] = 1
             target["active_task"] = active_task
             data.setdefault("pending_retries", {}).pop(retry_automation_id, None)
@@ -595,14 +828,15 @@ def main() -> int:
                 "ready": True,
                 "thread_id": target["thread_id"],
                 "host_id": target.get("host_id", "local"),
-                "model": target["model"],
-                "reasoning_effort": target["reasoning_effort"],
+                "model": model,
+                "reasoning_effort": reasoning_effort,
                 "prompt_file": target["prompt_file"],
+                "routing_profile_revision": profile_revision,
                 "dispatch_contract": {
                     "thread_id": target["thread_id"],
                     "host_id": target.get("host_id", "local"),
-                    "model": target["model"],
-                    "reasoning_effort": target["reasoning_effort"],
+                    "model": model,
+                    "reasoning_effort": reasoning_effort,
                     "prompt_file": target["prompt_file"],
                     "defaults_forbidden": True,
                     "lease_id": lease_id,

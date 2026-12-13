@@ -1,46 +1,32 @@
 # Changelog
 
+## 2.3.0
+
+- Renamed package identity to `video-production-kit` and made `media-production-env` the canonical environment dependency; `env4BC` remains supported for existing installs and package manifests.
+- Restricted toolkit updates to a clean `main` checkout and `git pull --ff-only origin main`; update installs no longer request legacy migration.
+- Added preflight checks for all legacy layout conflicts before any directory moves, plus a Windows offline smoke test for install, update, environment lookup, protected fixtures, and snapshot exclusions.
+- Added snapshot exclusions for private directories, credential files, transient files, Python caches, and reparse points.
+- Made the global task logger workspace-selectable through `--workspace-root` and `VIDEO_WORKSPACE_ROOT`.
+- Expanded package validation and Ubuntu/Windows CI for runtime contracts, release tests, and Seedance skill checks.
+- Documented the project pipeline from continuity preflight through generation, voice handoff, FFmpeg assembly, quality checks, and approval-gated delivery.
+
 ## 2.2.0
 
-- 工作区按“视频本体 + 项目资源”分层：本体仅含可复用工具、全局 Skills、索引、运行日志和模板；项目、素材、生成结果、交付、快照、私有 API、缓存和项目复盘均在资源区。
-- 增加一次性同盘迁移器及隐藏兼容 Junction/硬链接；既有根路径仍可用，但不保存第二份数据，不复制快照或媒体。
-- 新建项目、快照、任务日志和生产 Skill 全部改用规范路径；工具更新继续只执行 `git pull --ff-only origin main`，不使用 GitHub Release。
+- Split the workspace into reusable tools and logs under `视频本体` and user projects and assets under `项目资源`.
+- Added one-time legacy directory migration and hidden compatibility links.
+- Updated project creation, snapshots, task logging, and workflow instructions to use canonical paths.
 
 ## 2.1.0
 
-- 工具更新统一改为已登记 Git 工作副本的 `git pull --ff-only origin main`；不再下载、校验或安装发布压缩包。
-- `env4BC` 仅使用已安装环境或带 SHA-256 的经批准本地安装包；缺失时安全停止并联系维护人员。
-- 删除 GitHub 发布条目后，所有新电脑由 Codex 直接 clone/pull `main`。
+- Standardized toolkit updates on a registered Git checkout using fast-forward pulls from `main`.
+- Restricted environment bundle installs to local packages with a verified SHA-256 and a valid safety manifest.
+- Separated local environment configuration from video project tooling.
 
 ## 2.0.0
 
-- 首次安装记录固定官方 GitHub 源；以后 Codex 只需收到“更新视频工具”即可执行无损更新。
-- 更新只处理 tools 白名单，不读取或修改项目、素材、成品、API、日志、复盘和快照。
-- 增加 env4BC 三级环境钩子：已安装环境、本机带 SHA-256 的可信包、官方 GitHub Release；均失败时停止并联系维护人员。
+- Added a registered update source and explicit protected-data boundaries.
+- Added environment readiness checks and documented the independent environment package.
 
-## 1.1.0 environment split
+## 1.0.0
 
-- CC Switch、Seedance API 配置界面、模型路由和环境扫描已迁移至独立的 `env4BC`。
-- 视频包只保留视频项目、skills、生成流程与交付能力，并只检测 env4BC 是否就绪。
-- 所有安装和更新严格执行“缺什么改什么”，绝不扫描、移动、重命名、覆盖或删除素材、成品、快照、日志和隐藏任务记录。
-
-## 1.1.0 - 2026-08-12
-
-- 增加七个符合视频生产流程的固定 Chat，统一命名为 `视频生成 | XXX`，保存独立 thread ID、状态和租约。
-- 固定每个 Chat 的模型和思考程度；自动最高为 sol/medium，多数为 terra/medium，交付复盘使用 5.5 映射 deepseek-v4-pro。
-- 用户手动启用 sol/high 后必须恢复合同模型和 medium，脚本阻止 high 状态交接或完成。
-- 明确 Codex 是日常生产的唯一主入口；GUI 只处理安装扫描和涉密 API 配置。
-- 增加双击启动的图形化安装器，无需客户打开终端。
-- 安装前扫描 Python、ffmpeg、Codex 视频技能、已有配音技能和工作区。
-- 已有配音工具只检测并跳过，不重复安装音频程序、不覆盖已有技能。
-- 增加图形化 Seedance API 配置窗口，API Key 输入不会显示。
-- 安装后自动复制图形入口到工作区，客户后续可直接双击使用。
-
-## 1.0.0 - 2026-08-11
-
-- 首次公开版。
-- 提供多项目视频生产工作区安装器和项目创建器。
-- 打包生产管理、全局任务日志与 Seedance 2.0 技能。
-- 支持自定义工作区和 Codex 技能目录。
-- 提供隐藏输入的本机 Seedance API 配置程序。
-- 增加敏感信息、媒体、缓存和安装结果校验。
+- First public version with workspace installation, project creation, task logging, and Seedance workflow guidance.

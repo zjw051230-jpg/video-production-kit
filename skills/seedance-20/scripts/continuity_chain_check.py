@@ -15,6 +15,8 @@ IMMUTABLE_KEYS = [
     "vehicle_identity",
     "persistent_environment",
     "reference_tags",
+    "palette",
+    "camera_axis",
 ]
 TRANSIENT_KEYS = [
     "pose",
@@ -24,6 +26,7 @@ TRANSIENT_KEYS = [
     "camera_phase",
     "focus_state",
     "lighting_phase",
+    "lighting",
     "emotional_state",
     "audio_phase",
 ]
@@ -33,14 +36,35 @@ def load(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def allowance_has_reason(value: object) -> bool:
+    """A typed allowance must carry a non-empty reason or approval record."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if not isinstance(value, dict):
+        return False
+    if value.get("approved") is False or value.get("accepted") is False:
+        return False
+    for field in ("reason", "rationale", "approval", "approved_by", "accepted_by"):
+        detail = value.get(field)
+        if isinstance(detail, str) and detail.strip():
+            return True
+    return value.get("approved") is True or value.get("accepted") is True
+
+
 def has_allowance(clip: dict, key: str) -> bool:
-    blob = " ".join(str(item).lower() for item in (
-        clip.get("transition_in", ""),
-        clip.get("allowed_changes", []),
-        clip.get("accepted_deviations", []),
-        clip.get("continuity_breaks", []),
-    ))
-    return key.lower() in blob or "intentional" in blob or "axis reset" in blob
+    """Only per-field structured allowances can authorize a continuity change."""
+    aliases = {key}
+    if key == "lighting_phase":
+        aliases.add("lighting")
+    elif key == "camera_axis":
+        aliases.add("camera axis")
+    for source in (clip.get("allowed_changes"), clip.get("accepted_deviations")):
+        if not isinstance(source, dict):
+            continue
+        for field in aliases:
+            if field in source and allowance_has_reason(source[field]):
+                return True
+    return False
 
 
 def state_value(state: dict | None, key: str):

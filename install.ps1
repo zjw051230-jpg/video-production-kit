@@ -5,8 +5,11 @@ param(
   [string]$CodexHome = '',
   [string]$Env4BCRoot = '',
   [string]$Env4BCPackage = '',
+  [string]$MediaEnvRoot = '',
+  [string]$MediaEnvPackage = '',
   [switch]$Offline,
   [switch]$UpdateOnly,
+  [switch]$MigrateLegacy,
   [switch]$Force
 )
 
@@ -15,9 +18,11 @@ $packageRoot = $PSScriptRoot
 $manifestPath = Join-Path $packageRoot 'manifest.json'
 if (-not (Test-Path -LiteralPath $manifestPath)) { throw "安装包缺少 manifest.json。" }
 $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-& (Join-Path $packageRoot 'scripts\Resolve-Env4BC.ps1') -InstallRoot $Env4BCRoot -LocalPackage $Env4BCPackage -Offline:$Offline
-if ($LASTEXITCODE -ne 0) { throw 'env4BC 环境资源钩子失败。' }
-if (-not (Get-Command py -ErrorAction SilentlyContinue)) { throw 'env4BC 未能提供 Python，已停止，请联系维护人员处理。' }
+$selectedEnvRoot = if ($MediaEnvRoot) { $MediaEnvRoot } else { $Env4BCRoot }
+$selectedEnvPackage = if ($MediaEnvPackage) { $MediaEnvPackage } else { $Env4BCPackage }
+& (Join-Path $packageRoot 'scripts\Resolve-Env4BC.ps1') -InstallRoot $selectedEnvRoot -LocalPackage $selectedEnvPackage -Offline:$Offline
+if ($LASTEXITCODE -ne 0) { throw 'media-production-env 环境资源钩子失败。' }
+if (-not (Get-Command py -ErrorAction SilentlyContinue)) { throw 'media-production-env 未能提供 Python，已停止，请联系维护人员处理。' }
 
 $WorkspaceRoot = [IO.Path]::GetFullPath($WorkspaceRoot)
 if ([string]::IsNullOrWhiteSpace($CodexHome)) {
@@ -27,7 +32,9 @@ $CodexHome = [IO.Path]::GetFullPath($CodexHome)
 
 $layoutScript = Join-Path $packageRoot 'scripts\Initialize-BodyResourceLayout.ps1'
 if (-not (Test-Path -LiteralPath $layoutScript -PathType Leaf)) { throw "安装包缺少本体/资源分层器：$layoutScript" }
-& $layoutScript -WorkspaceRoot $WorkspaceRoot -MigrateLegacy
+$layoutArguments = @{ WorkspaceRoot = $WorkspaceRoot }
+if (-not $UpdateOnly -or $MigrateLegacy) { $layoutArguments['MigrateLegacy'] = $true }
+& $layoutScript @layoutArguments
 if ($LASTEXITCODE -ne 0) { throw '本体/资源分层初始化失败。' }
 
 $bodyRoot = Join-Path $WorkspaceRoot '视频本体'
@@ -100,8 +107,8 @@ Write-Output "Codex 技能目录：$codexSkillRoot"
 if ($ProjectName) { Write-Output "初始项目：$ProjectName" }
 if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { Write-Warning '未找到 ffmpeg；提示词与项目管理可用，但抽帧、转码和拼接功能需要另行安装 ffmpeg。' }
 
-$toolStateRoot = Join-Path $WorkspaceRoot '.word2video4BC'
+$toolStateRoot = Join-Path $WorkspaceRoot '.video-production-kit'
 New-Item -ItemType Directory -Force -Path $toolStateRoot | Out-Null
 Copy-Item -LiteralPath (Join-Path $packageRoot 'scripts\Update-Toolkit.ps1') -Destination (Join-Path $toolStateRoot 'Update-Toolkit.ps1') -Force
-[ordered]@{schema_version=3;repository='https://github.com/zjw051230-jpg/word2video4BC';main_branch='main';checkout_root=$packageRoot;update_transport='git-pull';installed_version=$manifest.version;update_command="powershell -ExecutionPolicy Bypass -File `"$toolStateRoot\Update-Toolkit.ps1`" -WorkspaceRoot `"$WorkspaceRoot`"";managed_scope=@('视频本体\01_程序与工具\3.skills\global','Codex skills','视频本体\01_程序与工具\New-VideoProject.ps1');protected_scope=@('项目资源','项目与素材','生成结果','交付','快照','私有 API','缓存','项目复盘');legacy_compatibility=@('1.projects','2.submission','3.skills','4.apis','5.summary','6.snapshot','tmp','task-log.jsonl','New-VideoProject.ps1');updated_at=(Get-Date).ToString('o')} | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $toolStateRoot 'update-source.json')
+[ordered]@{schema_version=4;repository='https://github.com/zjw051230-jpg/video-production-kit';main_branch='main';checkout_root=$packageRoot;update_transport='git-pull';installed_version=$manifest.version;update_command="powershell -ExecutionPolicy Bypass -File `"$toolStateRoot\Update-Toolkit.ps1`" -WorkspaceRoot `"$WorkspaceRoot`"";managed_scope=@('视频本体\01_程序与工具\3.skills\global','Codex skills','视频本体\01_程序与工具\New-VideoProject.ps1');protected_scope=@('项目资源','项目与素材','生成结果','交付','快照','私有 API','缓存','项目复盘');legacy_compatibility=@('1.projects','2.submission','3.skills','4.apis','5.summary','6.snapshot','tmp','task-log.jsonl','New-VideoProject.ps1');updated_at=(Get-Date).ToString('o')} | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $toolStateRoot 'update-source.json')
 attrib +h $toolStateRoot | Out-Null

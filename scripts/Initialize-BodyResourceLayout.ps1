@@ -112,19 +112,108 @@ function Move-SplitDirectory {
   Move-LegacyDirectory -Source $Source -Target $Target
 }
 
+function Assert-DirectoryMovePlan {
+  param([string]$Source, [string]$Target)
+  if (Test-EquivalentJunction $Source $Target) { return }
+  if (Test-Path -LiteralPath $Source) {
+    $item = Get-Item -LiteralPath $Source -Force
+    if ($item.LinkType) { throw "发现指向未知位置的链接，拒绝改写：$Source" }
+    if (-not $item.PSIsContainer) { throw "旧目录路径不是目录，拒绝改写：$Source" }
+    if (-not $MigrateLegacy) { throw "检测到旧工作区目录：$Source。请使用 -MigrateLegacy 显式迁移。" }
+    if (Test-Path -LiteralPath $Target) { throw "目标目录已存在，拒绝合并：$Target" }
+    return
+  }
+  if ((Test-Path -LiteralPath $Target) -and -not (Test-Path -LiteralPath $Target -PathType Container)) {
+    throw "目录目标被非目录内容占用：$Target"
+  }
+}
+
+function Assert-FileMovePlan {
+  param([string]$Source, [string]$Target, [switch]$CreateIfMissing)
+  if (Test-Path -LiteralPath $Source) {
+    if (-not (Test-Path -LiteralPath $Source -PathType Leaf)) { throw "旧文件路径不是文件，拒绝改写：$Source" }
+    if (Test-Path -LiteralPath $Target) {
+      if (-not (Test-Path -LiteralPath $Target -PathType Leaf) -or -not (Test-SameFileContent $Source $Target)) {
+        throw "目标文件已存在且内容不同，拒绝覆盖：$Target"
+      }
+    } elseif (-not $MigrateLegacy) {
+      throw "检测到旧工作区文件：$Source。请使用 -MigrateLegacy 显式迁移。"
+    }
+  } elseif ((Test-Path -LiteralPath $Target) -and -not (Test-Path -LiteralPath $Target -PathType Leaf)) {
+    throw "文件目标被非文件内容占用：$Target"
+  } elseif (-not (Test-Path -LiteralPath $Target) -and -not $CreateIfMissing -and -not $MigrateLegacy) {
+    return
+  }
+}
+
+function Assert-SplitDirectoryPlan {
+  param([string]$LegacyRoot, [string]$ResourceRoot, [string]$GlobalTarget, [string]$ResourceTarget)
+  if (-not (Test-Path -LiteralPath $LegacyRoot)) { return }
+  if (Test-EquivalentJunction $LegacyRoot $ResourceRoot) { return }
+  $rootItem = Get-Item -LiteralPath $LegacyRoot -Force
+  if ($rootItem.LinkType) { throw "兼容根目录指向未知位置：$LegacyRoot" }
+  if (-not $rootItem.PSIsContainer) { throw "兼容根路径不是目录：$LegacyRoot" }
+
+  Assert-DirectoryMovePlan -Source (Join-Path $LegacyRoot 'global') -Target $GlobalTarget
+  foreach ($item in @(Get-ChildItem -LiteralPath $LegacyRoot -Force -Directory)) {
+    if ($item.Name -eq 'global') { continue }
+    Assert-DirectoryMovePlan -Source $item.FullName -Target (Join-Path $ResourceTarget $item.Name)
+  }
+}
+
+$directoryMappings = @(
+  @{ name = '1.projects'; target = (Join-Path $ResourceRoot '1.projects') },
+  @{ name = '2.submission'; target = (Join-Path $ResourceRoot '2.submission') },
+  @{ name = '4.apis'; target = (Join-Path $ResourceRoot '4.apis') },
+  @{ name = '6.snapshot'; target = (Join-Path $ResourceRoot '6.snapshot') },
+  @{ name = 'tmp'; target = (Join-Path $CacheRoot 'tmp') }
+)
+$fileMappings = @(
+  @{ source = (Join-Path $WorkspaceRoot 'task-log.jsonl'); target = (Join-Path $BodyLogRoot 'task-log.jsonl'); create = $true },
+  @{ source = (Join-Path $WorkspaceRoot 'New-VideoProject.ps1'); target = (Join-Path $BodyToolsRoot 'New-VideoProject.ps1'); create = $false }
+)
+$rootTestFiles = @(
+  'image-test.png',
+  'seedance-test-i2v-response.json',
+  'seedance-test-i2v-status.json',
+  'seedance-test-i2v-v01.mp4',
+  'seedance-test-response.json',
+  'seedance-test-status.json',
+  'seedance-test-v01.mp4'
+)
+
+# Check every directory and file move before creating targets or moving legacy data.
+foreach ($requiredDirectory in @(
+  $BodyRoot, $BodyToolsRoot, $BodyIndexRoot, $BodyLogRoot, $BodyTemplatesRoot,
+  $ResourceRoot, $ResourceSkillsRoot, $ResourceSummaryRoot, $CacheRoot,
+  (Join-Path $ResourceRoot '4.apis\seedance')
+)) {
+  if ((Test-Path -LiteralPath $requiredDirectory) -and -not (Test-Path -LiteralPath $requiredDirectory -PathType Container)) {
+    throw "目录路径被非目录内容占用：$requiredDirectory"
+  }
+}
+foreach ($mapping in $directoryMappings) {
+  Assert-DirectoryMovePlan -Source (Join-Path $WorkspaceRoot $mapping.name) -Target $mapping.target
+}
+Assert-SplitDirectoryPlan -LegacyRoot (Join-Path $WorkspaceRoot '3.skills') -ResourceRoot $ResourceSkillsRoot -GlobalTarget $BodyGlobalSkills -ResourceTarget $ResourceSkillsRoot
+Assert-SplitDirectoryPlan -LegacyRoot (Join-Path $WorkspaceRoot '5.summary') -ResourceRoot $ResourceSummaryRoot -GlobalTarget $BodyGlobalLessons -ResourceTarget $ResourceSummaryRoot
+foreach ($mapping in $fileMappings) {
+  Assert-FileMovePlan -Source $mapping.source -Target $mapping.target -CreateIfMissing:$mapping.create
+}
+$rootTestDir = Join-Path $CacheRoot '根目录测试'
+if ((Test-Path -LiteralPath $rootTestDir) -and -not (Test-Path -LiteralPath $rootTestDir -PathType Container)) {
+  throw "测试缓存目标被非目录内容占用：$rootTestDir"
+}
+foreach ($name in $rootTestFiles) {
+  Assert-FileMovePlan -Source (Join-Path $WorkspaceRoot $name) -Target (Join-Path $rootTestDir $name)
+}
+
 New-Item -ItemType Directory -Force -Path `
   $BodyRoot, $BodyToolsRoot, $BodyIndexRoot, $BodyLogRoot, $BodyTemplatesRoot, `
   $ResourceRoot, $ResourceSkillsRoot, $ResourceSummaryRoot, $CacheRoot | Out-Null
 
 # Ordinary resource roots: real contents move once; legacy paths become hidden Junctions.
-foreach ($mapping in @(
-  @{ name = '1.projects'; target = (Join-Path $ResourceRoot '1.projects') },
-  @{ name = '2.submission'; target = (Join-Path $ResourceRoot '2.submission') },
-  @{ name = '4.apis'; target = (Join-Path $ResourceRoot '4.apis') },
-  @{ name = '6.snapshot'; target = (Join-Path $ResourceRoot '6.snapshot') },
-  @{ name = 'tmp'; target = (Join-Path $CacheRoot 'tmp') },
-  @{ name = '.word2video4BC'; target = (Join-Path $BodyToolsRoot '.word2video4BC') }
-)) {
+foreach ($mapping in $directoryMappings) {
   Move-LegacyDirectory -Source (Join-Path $WorkspaceRoot $mapping.name) -Target $mapping.target
 }
 New-Item -ItemType Directory -Force -Path (Join-Path $ResourceRoot '4.apis\seedance') | Out-Null
@@ -174,16 +263,6 @@ attrib +h $legacySummary | Out-Null
 Move-LegacyFile -Source (Join-Path $WorkspaceRoot 'task-log.jsonl') -Target (Join-Path $BodyLogRoot 'task-log.jsonl') -CreateIfMissing
 Move-LegacyFile -Source (Join-Path $WorkspaceRoot 'New-VideoProject.ps1') -Target (Join-Path $BodyToolsRoot 'New-VideoProject.ps1')
 
-$rootTestFiles = @(
-  'image-test.png',
-  'seedance-test-i2v-response.json',
-  'seedance-test-i2v-status.json',
-  'seedance-test-i2v-v01.mp4',
-  'seedance-test-response.json',
-  'seedance-test-status.json',
-  'seedance-test-v01.mp4'
-)
-$rootTestDir = Join-Path $CacheRoot '根目录测试'
 foreach ($name in $rootTestFiles) {
   Move-LegacyFile -Source (Join-Path $WorkspaceRoot $name) -Target (Join-Path $rootTestDir $name)
 }
@@ -205,7 +284,7 @@ $record = [ordered]@{
     snapshots = (Join-Path $ResourceRoot '6.snapshot')
     cache = $CacheRoot
   }
-  legacy_compatibility = @('1.projects','2.submission','3.skills','4.apis','5.summary','6.snapshot','tmp','.word2video4BC','task-log.jsonl','New-VideoProject.ps1')
+  legacy_compatibility = @('1.projects','2.submission','3.skills','4.apis','5.summary','6.snapshot','tmp','task-log.jsonl','New-VideoProject.ps1')
   migrated_legacy = [bool]$MigrateLegacy
   updated_at = (Get-Date).ToString('o')
 }

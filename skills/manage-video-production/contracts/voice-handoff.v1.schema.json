@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "media-production-voice-handoff.v1.schema.json",
+  "title": "Media Production Voice Handoff v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "contract",
+    "project_id",
+    "run_id",
+    "generated_at",
+    "include_captions",
+    "required_line_ids",
+    "missing_line_ids",
+    "waived_line_ids",
+    "track_count",
+    "tracks"
+  ],
+  "properties": {
+    "schema_version": {"const": 1},
+    "contract": {"const": "media-production-voice-handoff.v1"},
+    "project_id": {"type": "string", "minLength": 1},
+    "run_id": {"type": "string", "minLength": 1},
+    "generated_at": {"type": "string", "format": "date-time"},
+    "include_captions": {"type": "boolean"},
+    "required_line_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "missing_line_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+    "waived_line_ids": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/waiver"}
+    },
+    "track_count": {"type": "integer", "minimum": 0},
+    "tracks": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/track"}
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"include_captions": {"const": false}}},
+      "then": {
+        "properties": {
+          "tracks": {
+            "items": {"not": {"required": ["caption_text"]}}
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "waiver": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["line_id", "reason", "reviewer"],
+      "properties": {
+        "line_id": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 1},
+        "reviewer": {"type": "string", "minLength": 1}
+      }
+    },
+    "track": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "line_id",
+        "take_id",
+        "audio_relpath",
+        "sha256",
+        "duration_sec",
+        "format",
+        "qc_verdict",
+        "qc_score",
+        "review_status",
+        "provenance"
+      ],
+      "properties": {
+        "line_id": {"type": "string", "minLength": 1},
+        "take_id": {"type": "string", "minLength": 1},
+        "audio_relpath": {
+          "type": "string",
+          "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*\\\\)[A-Za-z0-9._/-]+\\.mp3$"
+        },
+        "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+        "duration_sec": {"type": "number", "exclusiveMinimum": 0},
+        "format": {"const": "mp3"},
+        "qc_verdict": {"enum": ["pass", "warn"]},
+        "qc_score": {"type": "integer", "minimum": 0, "maximum": 100},
+        "review_status": {"const": "approved"},
+        "provenance": {"$ref": "#/$defs/provenance"},
+        "caption_text": {"type": "string"}
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_id", "task_name", "input_task_id", "variant"],
+      "properties": {
+        "run_id": {"type": "string", "minLength": 1},
+        "task_name": {"type": "string", "minLength": 1},
+        "input_task_id": {"type": "string", "minLength": 1},
+        "variant": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "string", "minLength": 1}]}
+      }
+    }
+  }
+}

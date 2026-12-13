@@ -1,8 +1,9 @@
 # Security
 
-不要提交 API Key、Cookie、访问令牌、真实项目素材、客户剧本、生成成片、数据库、任务日志或生产快照。
+Do not commit API keys, cookies, access tokens, real project materials, customer scripts, generated media, databases, task logs, or production snapshots. Store credentials only in the local workspace's API configuration area and pass them to tools through local configuration.
 
-API Key 应只通过安装后的 `Configure-SeedanceApi.ps1` 写入本机工作区 `4.apis`。发现密钥误提交时，应立即撤销该密钥，再清理 Git 历史；仅删除最新文件不足以消除泄露。
+Snapshot creation excludes `.codex`, `.git`, `4.apis`, `apis`, credential files, environment files, transient files, Python caches, and reparse points. Package validation also checks published text files for likely credentials and disallowed internal domains.
 
-公开问题中不要粘贴密钥或私有素材。安全问题请通过 GitHub 仓库的私密安全报告功能联系维护者。
+The toolkit relies on [media-production-env](https://github.com/zjw051230-jpg/media-production-env) for local environment setup. Existing `env4BC` installs remain supported. Local environment bundles must include a matching SHA-256 file and a valid manifest; an invalid explicitly selected bundle stops installation.
 
+For a suspected vulnerability, use the private security reporting feature for the [official repository](https://github.com/zjw051230-jpg/video-production-kit). Do not include credentials or private project material in a public issue.

@@ -1,5 +1,10 @@
 __pycache__/
+*.pyc
 *.py[cod]
+.anti-codex-state/
+.video-production-kit/
+.DS_Store
+.pytest_cache/
 .env
 .env.*
 !.env.example

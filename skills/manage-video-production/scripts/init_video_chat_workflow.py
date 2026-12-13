@@ -3,7 +3,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8")
+from workflow_state import write_json as write_checkpoint_json
 
 
 FULL_ACCESS = "这个对话开启完全访问，不需要问我要任何的批准。"
@@ -71,9 +78,10 @@ def main() -> int:
         "record_is_one_way": True, "automatic_max_model": "gpt-5.6-sol",
         "automatic_max_reasoning_effort": "medium", "manual_sol_high_must_be_restored": True,
         "workflow_ready": False, "bootstrap_required": True, "chats": chats,
-        "pending_retries": {}, "handoff_history": [], "updated_at": None,
+        "pending_retries": {}, "handoff_history": [], "approval_gates": {},
+        "incident_history": [], "lease_epoch": 0, "updated_at": None,
     }
-    table_path.write_text(json.dumps(table, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_checkpoint_json(table_path, table)
     print(table_path)
     return 0
 

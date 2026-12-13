@@ -6,21 +6,27 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-WORKSPACE_ROOT = Path(r"D:\视频生成")
-CANONICAL_LOG_PATH = WORKSPACE_ROOT / "视频本体" / "03_运行日志" / "task-log.jsonl"
-LEGACY_LOG_PATH = WORKSPACE_ROOT / "task-log.jsonl"
-# v2.2.0 installs the canonical body path. The fallback keeps this skill usable
-# while an older workspace is awaiting its one-time layout migration.
-LOG_PATH = CANONICAL_LOG_PATH if CANONICAL_LOG_PATH.parent.exists() else LEGACY_LOG_PATH
+DEFAULT_WORKSPACE_ROOT = Path(r"D:\视频生成")
 TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
 PHASES = ("开始", "进展", "结束")
 
 
-def load_records():
-    if not LOG_PATH.exists():
+def get_log_path(args):
+    workspace_root = args.workspace_root or os.environ.get("VIDEO_WORKSPACE_ROOT")
+    root = Path(workspace_root).expanduser() if workspace_root else DEFAULT_WORKSPACE_ROOT
+    canonical = root / "视频本体" / "03_运行日志" / "task-log.jsonl"
+    legacy = root / "task-log.jsonl"
+    if workspace_root:
+        return canonical
+    # Keep compatibility with a workspace that has not completed its layout migration.
+    return canonical if canonical.parent.exists() else legacy
+
+
+def load_records(log_path):
+    if not log_path.exists():
         return []
     records = []
-    with LOG_PATH.open("r", encoding="utf-8-sig") as handle:
+    with log_path.open("r", encoding="utf-8-sig") as handle:
         for line_number, line in enumerate(handle, 1):
             line = line.strip()
             if not line:
@@ -33,7 +39,7 @@ def load_records():
 
 
 def command_read(args):
-    records = load_records()
+    records = load_records(get_log_path(args))
     if args.task_id:
         records = [r for r in records if r.get("任务ID") == args.task_id]
     if args.project:
@@ -52,7 +58,8 @@ def clean_paths(values):
 
 
 def command_append(args):
-    existing = load_records()
+    log_path = get_log_path(args)
+    existing = load_records(log_path)
     if args.phase == "开始":
         prior = [r for r in existing if r.get("任务ID") == args.task_id]
         if prior:
@@ -69,8 +76,8 @@ def command_append(args):
         "复盘位置": clean_paths(args.review),
         "备注标注": args.note or "",
     }
-    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with LOG_PATH.open("a", encoding="utf-8", newline="\n") as handle:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
         handle.flush()
         os.fsync(handle.fileno())
@@ -85,6 +92,7 @@ def build_parser():
     read_parser.add_argument("--task-id")
     read_parser.add_argument("--project")
     read_parser.add_argument("--limit", type=int, default=50)
+    read_parser.add_argument("--workspace-root", help="Workspace root (defaults to VIDEO_WORKSPACE_ROOT or D:\\视频生成).")
     read_parser.set_defaults(func=command_read)
 
     append_parser = subparsers.add_parser("append")
@@ -97,6 +105,7 @@ def build_parser():
     append_parser.add_argument("--evaluation")
     append_parser.add_argument("--review", action="append", default=[])
     append_parser.add_argument("--note")
+    append_parser.add_argument("--workspace-root", help="Workspace root (defaults to VIDEO_WORKSPACE_ROOT or D:\\视频生成).")
     append_parser.set_defaults(func=command_append)
     return parser
 

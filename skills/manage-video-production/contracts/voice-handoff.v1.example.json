@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "contract": "media-production-voice-handoff.v1",
+  "project_id": "proj_demo_01",
+  "run_id": "run_demo_01",
+  "generated_at": "2026-01-01T12:00:00+00:00",
+  "include_captions": false,
+  "required_line_ids": [
+    "line_001"
+  ],
+  "missing_line_ids": [],
+  "waived_line_ids": [],
+  "track_count": 1,
+  "tracks": [
+    {
+      "line_id": "line_001",
+      "take_id": "v01",
+      "audio_relpath": "audio/line_001_v01.mp3",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "duration_sec": 2.4,
+      "format": "mp3",
+      "qc_verdict": "pass",
+      "qc_score": 98,
+      "review_status": "approved",
+      "provenance": {
+        "run_id": "run_demo_01",
+        "task_name": "demo_task",
+        "input_task_id": "demo_line_001",
+        "variant": 1
+      }
+    }
+  ]
+}

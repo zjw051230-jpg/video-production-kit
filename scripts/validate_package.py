@@ -15,13 +15,34 @@ REQUIRED = (
     "scripts/Initialize-BodyResourceLayout.ps1",
     "scripts/Resolve-Env4BC.ps1",
     "scripts/Update-Toolkit.ps1",
+    "scripts/test_install.ps1",
+    "scripts/validate_package.py",
+    ".github/workflows/validate.yml",
     "README.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "docs/首次安装与使用.md",
+    "docs/发布边界.md",
     "skills/maintain-task-log/SKILL.md",
+    "skills/maintain-task-log/scripts/task_log.py",
     "skills/manage-video-production/SKILL.md",
     "skills/manage-video-production/references/chat-workflow.md",
     "skills/manage-video-production/scripts/manage_chat_workflow.py",
     "skills/manage-video-production/scripts/init_video_chat_workflow.py",
+    "skills/manage-video-production/scripts/workflow_state.py",
+    "skills/manage-video-production/scripts/validate_video_project.py",
+    "skills/manage-video-production/scripts/video_provider.py",
+    "skills/manage-video-production/scripts/run_video.py",
+    "skills/manage-video-production/scripts/import_voice_handoff.py",
+    "skills/manage-video-production/scripts/assemble_video.py",
+    "skills/manage-video-production/scripts/delivery_qc.py",
+    "skills/manage-video-production/scripts/snapshot-project.ps1",
+    "skills/manage-video-production/contracts/seedance-rest.fixture.json",
+    "skills/manage-video-production/contracts/voice-handoff.v1.schema.json",
+    "skills/manage-video-production/contracts/voice-handoff.v1.example.json",
+    "skills/manage-video-production/contracts/edit-plan.v1.schema.json",
     "skills/seedance-20/SKILL.md",
+    "tests/test_release.py",
 )
 FORBIDDEN_NAMES = {
     "credentials.json",
@@ -36,12 +57,20 @@ FORBIDDEN_NAMES = {
 FORBIDDEN_SUFFIXES = {
     ".db", ".sqlite", ".sqlite3", ".mp4", ".mov", ".mkv", ".avi", ".mp3", ".wav"
 }
-TEXT_SUFFIXES = {".md", ".txt", ".json", ".py", ".ps1", ".yaml", ".yml"}
+TEXT_SUFFIXES = {
+    ".md", ".txt", ".json", ".py", ".ps1", ".yaml", ".yml", ".js", ".html"
+}
 SECRET_PATTERNS = (
     re.compile(r"\bgh[opsu]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"),
     re.compile(r'"api_key"\s*:\s*"(?!YOUR_API_KEY|你的API_KEY|<[^>]+>|\*+|\s*")[^"]{12,}"', re.I),
 )
+FORBIDDEN_DOMAIN_PARTS = (("q1", ".com"), ("Glacier", "BaaS"))
+EXPECTED_REPOSITORY = "https://github.com/zjw051230-jpg/video-production-kit"
+
+
+def should_skip_tree_path(relative: Path) -> bool:
+    return any(part in {".git", ".anti-codex-state"} for part in relative.parts)
 
 
 def validate_package(root: Path) -> list[str]:
@@ -50,8 +79,11 @@ def validate_package(root: Path) -> list[str]:
         if not (root / relative).is_file():
             errors.append(f"missing required file: {relative}")
 
+    forbidden_domains = tuple("".join(parts).casefold() for parts in FORBIDDEN_DOMAIN_PARTS)
     for path in root.rglob("*"):
         relative = path.relative_to(root)
+        if should_skip_tree_path(relative):
+            continue
         parts = set(relative.parts)
         if "__pycache__" in parts or path.suffix.lower() == ".pyc":
             errors.append(f"cache file is not publishable: {relative}")
@@ -65,37 +97,47 @@ def validate_package(root: Path) -> list[str]:
             except UnicodeDecodeError:
                 errors.append(f"text file is not UTF-8: {relative}")
                 continue
-            for pattern in SECRET_PATTERNS:
-                if pattern.search(content):
-                    errors.append(f"possible secret in: {relative}")
+            if any(pattern.search(content) for pattern in SECRET_PATTERNS):
+                errors.append(f"possible secret in: {relative}")
+            lowered = content.casefold()
+            for forbidden_domain in forbidden_domains:
+                if forbidden_domain in lowered:
+                    errors.append(f"forbidden internal domain in: {relative}")
                     break
 
     try:
         manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8-sig"))
-        if manifest.get("name") != "word2video4BC":
-            errors.append("manifest name must be word2video4BC")
-        if not manifest.get("version"):
-            errors.append("manifest version is empty")
-        if manifest.get("environment_dependency") != "env4BC":
-            errors.append("environment dependency must be env4BC")
-        if manifest.get("version") != "2.2.0":
-            errors.append("manifest version must be 2.2.0")
-        if manifest.get("workspace_schema") != 2:
-            errors.append("workspace schema must be 2")
+        expected = {
+            "name": "video-production-kit",
+            "version": "2.3.0",
+            "environment_dependency": "media-production-env",
+            "workspace_schema": 2,
+        }
+        for key, value in expected.items():
+            if manifest.get(key) != value:
+                errors.append(f"manifest {key} must be {value}")
+        if manifest.get("skills") != ["maintain-task-log", "manage-video-production", "seedance-20"]:
+            errors.append("manifest skills must retain the three supported skills")
     except (OSError, json.JSONDecodeError) as exc:
         errors.append(f"invalid manifest: {exc}")
 
-    resolver = (root / "scripts/Resolve-Env4BC.ps1").read_text(encoding="utf-8-sig", errors="ignore")
-    updater = (root / "scripts/Update-Toolkit.ps1").read_text(encoding="utf-8-sig", errors="ignore")
-    if "SHA-256" not in resolver or "联系维护人员" not in resolver or "releases/latest" in resolver:
-        errors.append("env4BC local trust/stop contract is incomplete")
-    if (
-        "zjw051230-jpg/word2video4BC" not in updater
-        or "pull --ff-only" not in updater
-        or "-UpdateOnly" not in updater
-        or "releases/latest" in updater
-    ):
-        errors.append("direct Git update contract is incomplete")
+    resolver_path = root / "scripts/Resolve-Env4BC.ps1"
+    updater_path = root / "scripts/Update-Toolkit.ps1"
+    try:
+        resolver = resolver_path.read_text(encoding="utf-8-sig")
+        updater = updater_path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        errors.append(f"cannot read update contract: {exc}")
+    else:
+        if "SHA-256" not in resolver or "联系维护人员" not in resolver:
+            errors.append("media environment local trust/stop contract is incomplete")
+        if (
+            EXPECTED_REPOSITORY not in updater
+            or "pull --ff-only origin main" not in updater
+            or "-UpdateOnly" not in updater
+        ):
+            errors.append("direct Git update contract is incomplete")
+
     return errors
 
 
@@ -118,7 +160,10 @@ def validate_install(workspace: Path, codex_home: Path) -> list[str]:
         if not (workspace / relative).is_dir():
             if not (relative.endswith("task-log.jsonl") and (workspace / relative).is_file()):
                 errors.append(f"installed canonical path missing: {workspace / relative}")
-    for relative in ("1.projects", "2.submission", "3.skills/global", "4.apis/seedance", "5.summary/global", "6.snapshot", "task-log.jsonl", "New-VideoProject.ps1"):
+    for relative in (
+        "1.projects", "2.submission", "3.skills/global", "4.apis/seedance",
+        "5.summary/global", "6.snapshot", "task-log.jsonl", "New-VideoProject.ps1",
+    ):
         if not (workspace / relative).exists():
             errors.append(f"legacy compatibility path missing: {workspace / relative}")
     for skill in ("maintain-task-log", "manage-video-production", "seedance-20"):
@@ -127,6 +172,8 @@ def validate_install(workspace: Path, codex_home: Path) -> list[str]:
     task_script = codex_home / "skills" / "maintain-task-log" / "scripts" / "task_log.py"
     if task_script.is_file():
         content = task_script.read_text(encoding="utf-8-sig")
+        if "--workspace-root" not in content or "VIDEO_WORKSPACE_ROOT" not in content:
+            errors.append("installed task logger lacks portable workspace selection")
         if str(workspace) not in content:
             errors.append("installed task logger was not mapped to the selected workspace")
     return errors
