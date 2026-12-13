@@ -11,6 +11,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 sys.dont_write_bytecode = True
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8")
 from workflow_state import (
     load_json, mutate_json, record_submit_intent, record_submit_outcome,
     reconcile_intent, replay_submit_journal, routing_profile, write_json,

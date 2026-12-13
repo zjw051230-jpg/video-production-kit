@@ -7,6 +7,9 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8")
 from workflow_state import write_json as write_checkpoint_json
 
 
